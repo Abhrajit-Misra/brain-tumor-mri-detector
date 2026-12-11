@@ -70,10 +70,9 @@
      no unrelated edits, no generated junk.
    - **Commit at the end of every phase** (clear message, e.g.
      `Phase 2: data pipeline + model skeleton + GUI scaffold`), then
-     **push**. Council fixes (§4) get their own follow-up commit + push.
-     Only the main agent commits/pushes — subagents never commit.
+     **push**. Only the main agent commits/pushes — subagents never commit.
 8. Explain → implement → show how to check, phase by phase — then
-   commit, run the T3 council **once**, implement its suggestions (§4).
+   commit.
 
 ## 4. Subagent guide — DeepSeek V4.1 Flash + Muse Ember 1.1 (main workhorses) + SubQ Savant (verifier)
 
@@ -117,41 +116,6 @@ spawned as subagents whenever extra hands or a second opinion help.
 them.** Spawn them in parallel whenever work can be split, especially
 against the 5-hour deadline. Subagents run in the background; the main
 agent keeps working on non-overlapping tasks and integrates results.
-
-### T3 Council — once per phase, mandatory
-
-Skill: **"council" from [t3dotgg/tstack](https://github.com/t3dotgg/tstack/blob/main/skills/council/SKILL.md)
-on GitHub** (three delegates from different providers, parallel,
-high reasoning; here every delegate runs at `#max`, per above).
-
-- **When:** after **every phase** (1–8), once that phase's checks pass
-  and its commit is pushed. **Exactly once per phase — one round
-  only.** Do not re-run the council after fixes to chase a higher
-  score (this deliberately overrides the skill's default "loop until
-  they agree" — it prevents scope creep and burns no sprint time).
-- **Members (spawn all three in parallel, read-only review):**
-  - Muse Ember 1.1 Free — `opencode/muse-ember-1.1-free#max`
-  - DeepSeek V4.1 Flash Free — `opencode/deepseek-v4.1-flash-free#max`
-  - SubQ Savant 1.4 Free — `opencode/subq-savant-1.4-free#max`
-  - If a named member is unavailable, report it — do not silently
-    substitute a different model.
-- **Brief each delegate with:** the phase goal, what was actually
-  done, the relevant diff/files, and how it was checked (commands run,
-  results/numbers from `outputs/` where relevant). Ask each for:
-  findings ranked by severity, specific fix suggestions, and a
-  **score out of 10** for the phase work (no score = say so, never
-  invent one). Delegates must not re-run the final test evaluation
-  or tune anything from test numbers — review only.
-- **Then the main agent:** wait for all three (no edits while a
-  delegate is still reviewing the same checkout), summarise where
-  they agree/disagree, **implement their valid suggestions within
-  the phase's scope**, re-run the phase checks, and commit + push
-  the fixes as a separate commit (e.g. `Phase 2 council fixes: …`).
-  Note any rejected/out-of-scope suggestion with its reason in the
-  phase-completion reply. Optional nits must not grow the scope.
-- **Record:** this project has no PR workflow, so put the council
-  result (each delegate + score /10) in the phase-completion reply;
-  the fixes themselves are recorded by their commit.
 
 Suggested 5h task splits (default assignees; reassign freely —
 every subagent at `#max` thinking):
@@ -202,13 +166,6 @@ Coordination rules (non-negotiable):
     never commit). Check `git status` + the staged diff before every
     commit; never commit dataset/weights/secrets. One phase = at
     least one commit, pushed in the same session (§3 rule 7).
-11. **Council once per phase:** after each phase's checks pass and
-    its commit is pushed, spawn the T3 council (Muse + DeepSeek +
-    SubQ, all `#max`, parallel, read-only) **exactly once**; the
-    main agent implements the valid suggestions, re-checks, then
-    commits + pushes the fixes separately. Never re-run the council
-    for the same phase (§4 "T3 Council").
-
 ## 5. Compute: CPU or GPU — both allowed, both free
 
 Code must be device-agnostic: `device = cuda if torch.cuda.is_available() else cpu`.
@@ -250,8 +207,7 @@ Use `@st.cache_resource` to load the model once; validate uploads
 - [ ] Disclaimer visible in README *and* GUI; accuracy/F1 tracked per
       class, never accuracy alone
 - [ ] No dataset, weights, or `kaggle.json` committed to Git
-- [ ] Every phase committed + pushed; T3 council run exactly once
-      per phase (§4) with its valid suggestions implemented
+- [ ] Every phase committed + pushed
 
 ## 8. Tech stack
 
