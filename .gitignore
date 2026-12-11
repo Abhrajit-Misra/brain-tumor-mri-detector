@@ -1,0 +1,27 @@
+# Data (never commit the dataset)
+data/
+
+# Model weights (never commit)
+models/*.pth
+*.pth
+*.pt
+*.onnx
+
+# Outputs / runs
+outputs/
+
+# Secrets
+kaggle.json
+.env
+
+# Python env & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
