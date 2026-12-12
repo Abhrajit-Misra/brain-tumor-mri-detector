@@ -144,7 +144,7 @@ def show_predict_tab():
         st.error("Sorry, that file could not be read as an image. Please try another jpg/jpeg/png.")
         return
 
-    st.image(image, caption="Uploaded MRI preview", use_container_width=True)
+    st.image(image, caption="Uploaded MRI preview", width="stretch")
 
     # Dummy prediction: fixed demo probabilities, clearly labelled.
     dummy_probs = {name: DUMMY_PROBS.get(name, 0.0) for name in CLASS_NAMES}
@@ -215,7 +215,7 @@ def show_metrics_tab():
                     rows.append({"class": class_name, "f1": values})
             if rows:
                 st.subheader("Per-class metrics")
-                st.dataframe(rows, use_container_width=True)
+                st.dataframe(rows, width="stretch")
         else:
             st.info("No per-class table found in results.json yet.")
             st.json(results)
@@ -226,7 +226,7 @@ def show_metrics_tab():
         st.image(
             str(confusion_path),
             caption="Confusion matrix (rows = true class, columns = predicted class)",
-            use_container_width=True,
+            width="stretch",
         )
 
 
@@ -248,7 +248,7 @@ def show_gallery_tab():
 
     if sample_files:
         for path in sample_files:
-            st.image(str(path), caption=path.name, use_container_width=True)
+            st.image(str(path), caption=path.name, width="stretch")
     else:
         st.write("Waiting for Phase 5 sample figures:")
         st.write("- **Correct tumor** prediction — placeholder (Phase 5)")

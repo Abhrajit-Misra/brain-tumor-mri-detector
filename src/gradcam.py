@@ -330,6 +330,17 @@ def load_checkpoint(
             f"checkpoint missing required keys {missing}; expected keys: "
             f"{list(CHECKPOINT_KEYS)}"
         )
+    unexpected = sorted(set(checkpoint) - set(CHECKPOINT_KEYS))
+    if unexpected:
+        raise ValueError(
+            f"checkpoint has unexpected keys {unexpected}; expected exactly: "
+            f"{list(CHECKPOINT_KEYS)}"
+        )
+    if list(checkpoint["class_names"]) != list(CLASS_NAMES):
+        raise ValueError(
+            f"checkpoint class_names {list(checkpoint['class_names'])} do not "
+            f"match canonical order {list(CLASS_NAMES)}; refusing to load"
+        )
 
     if model is not None:
         model.load_state_dict(checkpoint["model_state_dict"])

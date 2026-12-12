@@ -46,7 +46,12 @@ def build_model(num_classes: int = NUM_CLASSES, pretrained: bool = True) -> nn.M
 
 
 def freeze_backbone(model: nn.Module) -> None:
-    """Stage A: freeze every backbone (features) parameter, train head only."""
+    """Stage A: freeze every backbone (features) parameter, train head only.
+
+    Note: freezing parameters does not stop BatchNorm running-stat updates
+    while the model is in train() mode. src/train.py keeps ``features`` in
+    eval() during the frozen stage so the pretrained backbone stays frozen.
+    """
     for param in model.features.parameters():
         param.requires_grad_(False)
     for param in model.classifier.parameters():

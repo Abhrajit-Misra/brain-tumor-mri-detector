@@ -3,9 +3,16 @@
 What this does, in order (the order is the anti-leakage rule):
 1. Reads ONLY the raw folders ``data/raw/Training`` and ``data/raw/Testing``.
    Phase 1 already audited them (outputs/dataset_audit.json): 7,200 images,
-   0 corrupt, 0 exact cross-split duplicates, so no files are dropped here.
-2. SPLIT FIRST: per class, shuffle ``Training/`` with seed 42 and carve a
-   stratified 10% validation set. Same class mix in train and val.
+   0 corrupt, 0 exact Training<->Testing duplicates. NOTE: a later audit
+   (Phase 2 DeepSeek verification) found exact duplicates *inside*
+   ``Training/`` itself (byte-identical augmented copies), so step 2 is
+   duplicate-aware — see below.
+2. SPLIT FIRST, GROUP-AWARE: per class, group ``Training/`` files by exact
+   content hash (sha256), shuffle the GROUPS with seed 42, and assign whole
+   groups to validation until it reaches ~10% of the class. Identical images
+   can therefore never straddle train/val (that would leak validation and
+   inflate the F1 used for checkpoint selection). No files are dropped:
+   train+val still partition all of raw ``Training/`` exactly.
 3. Copies (never moves) train/val into ``data/processed/`` and copies the
    shipped ``Testing/`` folder UNCHANGED to ``data/processed/test``. That
    test copy stays locked until the single Phase 4 final evaluation.
@@ -23,21 +30,30 @@ Run:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import random
 import shutil
+import stat
+import sys
 from pathlib import Path
 
-# Keep in sync with the frozen contract in src/config.py.
-CLASS_NAMES = ["glioma", "meningioma", "pituitary", "notumor"]
-SEED = 42
-VAL_FRACTION = 0.10
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-RAW_DIR = PROJECT_ROOT / "data" / "raw"
-PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
-SPLIT_REPORT_PATH = PROJECT_ROOT / "outputs" / "data_split.json"
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.config import (  # noqa: E402  (single source of truth, no drift)
+    CLASS_NAMES,
+    DATA_PROCESSED_DIR as PROCESSED_DIR,
+    DATA_RAW_DIR as RAW_DIR,
+    OUTPUTS_DIR,
+    SEED,
+    VAL_FRACTION,
+)
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+SPLIT_REPORT_PATH = OUTPUTS_DIR / "data_split.json"
 
 
 def list_class_images(class_dir: Path) -> list[Path]:
@@ -52,6 +68,22 @@ def copy_files(files: list[Path], dest_dir: Path) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
     for src in files:
         shutil.copy2(src, dest_dir / src.name)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def group_by_content(files: list[Path]) -> list[tuple[str, list[Path]]]:
+    """Group byte-identical files; (hash, files) sorted by first filename."""
+    by_hash: dict[str, list[Path]] = {}
+    for path in files:  # files arrive sorted, so groups stay sorted
+        by_hash.setdefault(sha256_file(path), []).append(path)
+    return sorted(by_hash.items(), key=lambda item: item[1][0].name)
 
 
 def main() -> int:
@@ -76,17 +108,30 @@ def main() -> int:
         print("        Nothing was changed. Rerun with --force to rebuild it.")
         return 1
     if args.force:
+        def _chmod_retry(func, path, _exc):  # Windows: clear R/O attr, retry once
+            os.chmod(path, stat.S_IRWXU)
+            func(path)
+
+        # rmtree(onerror=...) pre-3.12 vs rmtree(onexc=...) 3.12+; the handler
+        # signature (func, path, exc) works for both, so pick by inspection.
+        import inspect
+
+        _rmtree_kwarg = (
+            "onexc"
+            if "onexc" in inspect.signature(shutil.rmtree).parameters
+            else "onerror"
+        )
         for name in ("train", "val", "test"):
             folder = PROCESSED_DIR / name
             if folder.exists():
-                shutil.rmtree(folder)
+                shutil.rmtree(folder, **{_rmtree_kwarg: _chmod_retry})
 
     rng = random.Random(SEED)
     report: dict = {
         "seed": SEED,
         "val_fraction": VAL_FRACTION,
         "rule": "split first, augment second (augment lives in src/data.py, train only)",
-        "phase1_audit": "7200 images, 0 corrupt, 0 cross-split duplicates (outputs/dataset_audit.json)",
+        "phase1_audit": "7200 images, 0 corrupt, 0 Training<->Testing duplicates (outputs/dataset_audit.json); duplicates INSIDE Training are handled group-aware below",
         "classes": {},
     }
     totals = {"train": 0, "val": 0, "test": 0}
@@ -100,11 +145,27 @@ def main() -> int:
             print(f"[error] No images for class {class_name!r} in raw folders.")
             return 1
 
-        shuffled = list(train_files)
-        rng.shuffle(shuffled)
-        n_val = int(round(len(shuffled) * VAL_FRACTION))
-        val_files = shuffled[:n_val]
-        new_train_files = shuffled[n_val:]
+        # Group-aware split: identical-content groups go wholly to one side.
+        groups = group_by_content(train_files)  # list[(sha256, [files])]
+        rng.shuffle(groups)
+        target_val = int(round(len(train_files) * VAL_FRACTION))
+        val_groups: list[tuple[str, list[Path]]] = []
+        n_val_so_far = 0
+        for group in groups:
+            if n_val_so_far >= target_val:
+                break
+            val_groups.append(group)
+            n_val_so_far += len(group[1])
+        val_hash_set = {digest for digest, _ in val_groups}
+        val_files = [p for _, group in val_groups for p in group]
+        new_train_files = [
+            p for digest, group in groups if digest not in val_hash_set for p in group
+        ]
+        # Invariants: exact partition of raw Training, zero hash overlap.
+        assert len(new_train_files) + len(val_files) == len(train_files)
+        train_hash_set = {digest for digest, _ in groups} - val_hash_set
+        assert not (train_hash_set & val_hash_set), "duplicate straddles train/val!"
+        redundant = len(train_files) - len(groups)
 
         copy_files(new_train_files, PROCESSED_DIR / "train" / class_name)
         copy_files(val_files, PROCESSED_DIR / "val" / class_name)
@@ -116,6 +177,9 @@ def main() -> int:
             "train": len(new_train_files),
             "val": len(val_files),
             "test": len(test_files),
+            "duplicate_groups_in_raw_training": sum(1 for _, g in groups if len(g) > 1),
+            "redundant_duplicate_files": redundant,
+            "train_val_shared_hashes": 0,
         }
         totals["train"] += len(new_train_files)
         totals["val"] += len(val_files)

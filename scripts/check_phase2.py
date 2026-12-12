@@ -5,12 +5,16 @@ Checks, with plain PASS/FAIL lines:
 2. One train/val batch has shape ([32,3,H,W], [32]).
 3. Model skeleton: (2,3,64,64) -> (2,4) logits.
 4. evaluate skeleton: compute_metrics on a known toy example.
-5. gradcam skeleton: heatmap for one real MRI has shape (H,W) in [0,1],
-   and the 3-panel figure can be built (saved under outputs/).
+5. gradcam skeleton: heatmap for one real MRI has shape (H,W) in [0,1]
+   and is non-degenerate, and the 3-panel figure can be built.
+6. No exact-duplicate content hash is shared between train/val/test
+   (group-aware split guard — added after DeepSeek verification found
+   duplicates straddling train/val in the naive split).
+7. GUI scaffold via Streamlit AppTest: empty app AND a valid PNG upload
+   both run with 0 exceptions (upload path exercises bar_chart/pandas —
+   added after DeepSeek found pandas 3.1.2 crashed valid uploads).
 
 Run:  python scripts/check_phase2.py
-GUI scaffold is checked separately:
-    python -c "from streamlit.testing.v1 import AppTest; at=AppTest.from_file('app/app.py', default_timeout=60).run(); assert not at.exception; print('APP PASS')"
 """
 
 from __future__ import annotations
@@ -44,6 +48,25 @@ def main() -> int:
         for class_name in CLASS_NAMES:
             n = len(list((split_dir / class_name).glob("*")))
             check(n == expected_each, f"{split_dir.name}/{class_name} has {n} (expected {expected_each})")
+
+    # 1b. No content hash shared across splits (duplicate-leakage guard).
+    import hashlib
+
+    def hash_set(split_dir, class_name):
+        return {
+            hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in (split_dir / class_name).glob("*")
+        }
+
+    train_hashes = {c: hash_set(TRAIN_DIR, c) for c in CLASS_NAMES}
+    val_hashes = {c: hash_set(VAL_DIR, c) for c in CLASS_NAMES}
+    test_hashes = {c: hash_set(TEST_DIR, c) for c in CLASS_NAMES}
+    all_train = set().union(*train_hashes.values())
+    all_val = set().union(*val_hashes.values())
+    all_test = set().union(*test_hashes.values())
+    check(not (all_train & all_val), "no content hash shared between train and val")
+    check(not (all_train & all_test), "no content hash shared between train and test")
+    check(not (all_val & all_test), "no content hash shared between val and test")
 
     # 2. Batch shapes.
     loaders = get_dataloaders()
@@ -92,6 +115,36 @@ def main() -> int:
 
     plt.close(fig)
     check(out_path.exists(), f"gradcam 3-panel figure saved to {out_path}")
+
+    # 6. GUI scaffold: empty app + valid upload must both run clean.
+    from io import BytesIO
+
+    import matplotlib
+
+    # AppTest runs the app in a worker thread: force the headless backend
+    # first, otherwise TkAgg shutdown noise makes the exit code 1 despite PASS.
+    matplotlib.use("Agg", force=True)
+    from streamlit.testing.v1 import AppTest
+
+    app_path = PROJECT_ROOT / "app" / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=60).run()
+    check(not at.exception, f"GUI empty state has 0 exceptions (got {[str(e.message)[:120] for e in at.exception]})")
+    check([t.label for t in at.tabs] == ["Predict", "Metrics", "Grad-CAM Gallery", "About"],
+          f"GUI tabs {[t.label for t in at.tabs]}")
+    check(any("not a medical diagnosis" in (c.value or "") for c in at.caption),
+          "GUI disclaimer caption present")
+    buf = BytesIO()
+    Image.new("RGB", (64, 64), (128, 128, 128)).save(buf, format="PNG")
+    at.file_uploader[0].upload("test_mri.png", buf.getvalue(), "image/png")
+    at.run()
+    check(not at.exception, f"GUI valid-upload state has 0 exceptions (got {[str(e.message)[:120] for e in at.exception]})")
+    metric_labels = [m.label for m in at.metric]
+    check(any("Dummy predicted" in label for label in metric_labels),
+          f"GUI upload shows dummy prediction metrics {metric_labels}; no errors {[e.value for e in at.error]}")
+    check(len(at.get("vega_lite_chart")) >= 1,
+          f"GUI upload renders probability bar chart (vega_lite_chart count={len(at.get('vega_lite_chart'))})")
+    check(len(at.get("image")) >= 2,
+          f"GUI upload renders preview + placeholder figure (image count={len(at.get('image'))})")
 
     print("ALL PHASE 2 CHECKS PASSED (test set untouched, nothing trained).")
     return 0

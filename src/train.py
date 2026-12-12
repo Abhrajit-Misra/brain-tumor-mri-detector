@@ -114,9 +114,17 @@ def train_one_epoch(
     scaler: GradScaler | None = None,
     max_steps: int | None = None,
     desc: str = "train",
+    keep_frozen_eval: bool = False,
 ) -> float:
-    """One training pass. Returns average loss over samples seen."""
+    """One training pass. Returns average loss over samples seen.
+
+    ``keep_frozen_eval`` (Stage A): after ``model.train()``, put the frozen
+    backbone back in eval() so its BatchNorm running stats stay frozen too
+    (parameter freezing alone does not stop BN stat updates).
+    """
     model.train()
+    if keep_frozen_eval:
+        model.features.eval()
     total_loss, total_seen = 0.0, 0
     for step, (images, labels) in enumerate(tqdm(loader, desc=desc, leave=False)):
         if max_steps is not None and step >= max_steps:
@@ -227,6 +235,7 @@ def _run_stage(
         train_loss = train_one_epoch(
             model, train_loader, criterion, optimizer, device, scaler,
             desc=f"{stage_name} epoch {epoch}",
+            keep_frozen_eval=(stage_name == "frozen"),
         )
         val_loss, metrics = validate_one_epoch(model, val_loader, criterion, device)
         row = {
@@ -277,7 +286,10 @@ def smoke_test(args: argparse.Namespace) -> int:
     print(f"batch: images {tuple(images.shape)} labels {tuple(labels.shape)}")
     assert images.shape[0] == args.batch_size and images.shape[1] == 3
 
-    loss = train_one_epoch(model, train_loader, criterion, optimizer, device, scaler, max_steps=1)
+    loss = train_one_epoch(
+        model, train_loader, criterion, optimizer, device, scaler,
+        max_steps=1, keep_frozen_eval=True,  # smoke test runs the frozen stage
+    )
     val_loss, partial_metrics = validate_one_epoch(
         model, val_loader, criterion, device, max_steps=1
     )

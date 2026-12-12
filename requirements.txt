@@ -1,5 +1,6 @@
 # Pinned 2026-12-11 (Phase 1). torch/torchvision are CUDA builds: reinstall with pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124 before pip install -r requirements.txt
 # scikit-learn pinned to 1.6.1 (not latest): the 1.10.0 wheel is blocked by Windows Smart App Control on this machine (unsigned _isfinite.pyd); 1.6.1 imports verified OK.
+# pandas pinned to 2.2.3 (not 3.1.2): 3.1.2's pandas._libs.testing.pyd is blocked by Windows Smart App Control here, which crashes streamlit's bar_chart/dataframe on upload; 2.2.3 imports verified OK (Phase 2 fix). NOTE: install with `python -m pip` — pip.exe itself is blocked on this machine.
 altair==6.4.0
 anyio==4.16.0
 attrs==26.1.0
@@ -40,7 +41,7 @@ networkx==3.7
 numpy==2.5.4
 opencv-python-headless==5.1.0.95
 packaging==26.4
-pandas==3.1.2
+pandas==2.2.3
 pillow==13.0.0
 platformdirs==4.14.10
 protobuf==7.37.0
