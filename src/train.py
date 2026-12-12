@@ -115,16 +115,22 @@ def train_one_epoch(
     max_steps: int | None = None,
     desc: str = "train",
     keep_frozen_eval: bool = False,
+    keep_prefix_frozen_eval: bool = False,
 ) -> float:
     """One training pass. Returns average loss over samples seen.
 
     ``keep_frozen_eval`` (Stage A): after ``model.train()``, put the frozen
     backbone back in eval() so its BatchNorm running stats stay frozen too
     (parameter freezing alone does not stop BN stat updates).
+    ``keep_prefix_frozen_eval`` (Stage B): same idea for every backbone
+    block EXCEPT the last one being fine-tuned (``features[:-1].eval()``),
+    so still-frozen blocks do not drift their BN running stats.
     """
     model.train()
     if keep_frozen_eval:
         model.features.eval()
+    elif keep_prefix_frozen_eval:
+        model.features[:-1].eval()
     total_loss, total_seen = 0.0, 0
     for step, (images, labels) in enumerate(tqdm(loader, desc=desc, leave=False)):
         if max_steps is not None and step >= max_steps:
@@ -236,6 +242,7 @@ def _run_stage(
             model, train_loader, criterion, optimizer, device, scaler,
             desc=f"{stage_name} epoch {epoch}",
             keep_frozen_eval=(stage_name == "frozen"),
+            keep_prefix_frozen_eval=(stage_name != "frozen"),
         )
         val_loss, metrics = validate_one_epoch(model, val_loader, criterion, device)
         row = {
