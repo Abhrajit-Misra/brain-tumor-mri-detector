@@ -1,13 +1,19 @@
-"""Metrics + result files for evaluation (Phase 2 skeleton; Phase 4 runs it).
+"""Metrics + result files for evaluation (Phase 4: single final test run).
 
 Phase safety:
 - Importing this module runs nothing. No test-set inference happens on
-  import, on CLI run, or at module load.
-- The full test-set inference loop is **Phase 4**; ``evaluate_test_set()``
-  below is a clearly-marked stub raising NotImplementedError.
-- The locked shipped ``Testing/`` set is used ONCE, at the end, on the
-  frozen best checkpoint (saved by validation F1, seed 42). Never re-tune
-  from test numbers.
+  import or at module load.
+- ``evaluate_test_set()`` runs the full test-set inference loop exactly
+  ONCE, on the frozen best checkpoint (saved by validation F1, seed 42),
+  and refuses to run again over an existing results.json unless
+  ``force=True`` is passed explicitly (the test-once guard).
+- Never re-tune from test numbers. Tune on validation only.
+
+Run the single final evaluation (Phase 4) with:
+    python -m src.evaluate
+Writes to outputs/: results.json, classification_report.txt,
+confusion_matrix.png, test_predictions.csv (every image),
+worst_mistakes.csv (most-confident wrong predictions first).
 
 Pure metrics (real + testable right now):
     metrics = compute_metrics(y_true, y_pred, CLASS_NAMES)
@@ -32,17 +38,33 @@ Disclaimer: For education only — not a medical diagnosis tool.
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from src.config import CLASS_NAMES, RESULTS_JSON_PATH
+from src.config import (
+    BEST_CHECKPOINT_PATH,
+    CLASS_NAMES,
+    DEVICE,
+    DISCLAIMER,
+    IMAGE_SIZE,
+    PROJECT_ROOT,
+    RESULTS_JSON_PATH,
+    SEED,
+    USE_AMP,
+)
 
 __all__ = [
     "CLASS_NAMES",
     "compute_metrics",
     "save_results",
     "evaluate_test_set",
+    "load_evaluation_model",
+    "collect_predictions",
+    "save_predictions_csv",
+    "worst_mistakes",
+    "save_worst_mistakes",
     "classification_report_text",
     "plot_confusion_matrix",
 ]
@@ -396,31 +418,354 @@ def save_results(
 
 
 # ---------------------------------------------------------------------------
-# Phase 4 stub — full test-set inference loop is NOT implemented in Phase 2
+# Phase 4 — the SINGLE final evaluation on the locked test set
 # ---------------------------------------------------------------------------
 
+PREDICTIONS_FILENAME = "test_predictions.csv"
+WORST_MISTAKES_FILENAME = "worst_mistakes.csv"
+DEFAULT_WORST_MISTAKES_LIMIT = 20
 
-def evaluate_test_set(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    """Phase 4 stub: run the SINGLE final evaluation on the locked test set.
 
-    Phase 4 will (and only then):
-      1. load ``models/best_model.pth`` with ``weights_only=True``
-         (checkpoint keys in src.config.CHECKPOINT_KEYS; best checkpoint
-         chosen by VALIDATION F1, never test);
-      2. run inference over shipped locked ``Testing/`` / test set,
-         no augmentation, preprocessing identical to validation;
-      3. collect y_true / y_pred + per-image confidence;
-      4. call ``compute_metrics(y_true, y_pred, CLASS_NAMES)``;
-      5. call ``save_results(metrics, outputs_dir=outputs/)`` writing
-         results.json + classification_report.txt + confusion_matrix.png;
-      6. write worst-mistakes list (file, true, predicted, confidence)
-         and Grad-CAM samples in Phase 5.
+def _relative_file(path: str | Path) -> str:
+    """Project-relative path string when possible (portable CSVs/results).
 
-    Must never run on import. No test-set inference happens in Phase 2.
-    Never re-tune from these numbers; test set is touched once at the end.
+    Lexical (unresolved) path first: ``data/`` may be a junction to a
+    non-synced folder (architecture.md §5), and ``resolve()`` would follow
+    it out of the project tree. The lexical path still opens correctly
+    through the junction.
     """
-    raise NotImplementedError(
-        "Phase 4: full test-set inference loop is not implemented yet; "
-        "test set remains locked. Use compute_metrics() on validation "
-        "labels only during Phase 2, or implement Phase 4 explicitly."
+    path = Path(path)
+    absolute = path if path.is_absolute() else (PROJECT_ROOT / path)
+    try:
+        return str(absolute.relative_to(PROJECT_ROOT))
+    except ValueError:
+        pass
+    try:
+        return str(path.resolve().relative_to(PROJECT_ROOT.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def load_evaluation_model(
+    checkpoint_path: str | Path | None = None,
+    device: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Load the frozen best checkpoint strictly; return (model, checkpoint).
+
+    Uses ``src.gradcam.load_checkpoint`` (``weights_only=True``, exact
+    CHECKPOINT_KEYS, canonical class order) and loads the state dict into a
+    fresh EfficientNet-B0 (4-class head, pretrained=False — the trained
+    weights fully define the model, so no download is needed). Loading
+    happens BEFORE any test loader is built, so a bad checkpoint can never
+    burn the single test-set use.
+    """
+    device_name = device or DEVICE
+    ckpt_path = Path(checkpoint_path) if checkpoint_path is not None else BEST_CHECKPOINT_PATH
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"Checkpoint not found: {ckpt_path}. Phase 4 needs the frozen "
+            "best checkpoint (models/best_model.pth) from Phase 3."
+        )
+
+    from src.gradcam import load_checkpoint
+    from src.model import build_model
+
+    model = build_model(num_classes=len(CLASS_NAMES), pretrained=False)
+    checkpoint = load_checkpoint(ckpt_path, model=model, map_location=device_name)
+    model.to(device_name)
+    model.eval()
+    return model, checkpoint
+
+
+def collect_predictions(
+    model: Any,
+    loader: Any,
+    device: str | None = None,
+) -> list[dict[str, Any]]:
+    """Run inference over a (no-shuffle) loader; one record per image.
+
+    Records carry: file (project-relative), filename, true/predicted index
+    and label, confidence_pct (softmax % for the predicted class — NOT test
+    accuracy %), correct flag, and per-class probabilities.
+
+    The loader must iterate ``loader.dataset.samples`` in order with
+    ``shuffle=False`` (both val and test loaders do); the alignment between
+    batches and file paths is asserted sample-by-sample. Preprocessing is
+    whatever transform the loader's dataset already carries — callers pass
+    the eval transform (no augmentation), identical to validation.
+    """
+    import torch
+    from torch.amp import autocast
+
+    device_name = device or DEVICE
+    dataset = getattr(loader, "dataset", None)
+    samples = getattr(dataset, "samples", None)
+    if samples is None:
+        raise ValueError(
+            "collect_predictions needs a BrainMRIDataset loader: file paths "
+            "come from dataset.samples (in-order, shuffle=False)."
+        )
+
+    model.eval()
+    records: list[dict[str, Any]] = []
+    index = 0
+    with torch.no_grad():
+        for images, labels in loader:
+            images = images.to(device_name)
+            with autocast(
+                device_type="cuda", enabled=USE_AMP and device_name == "cuda"
+            ):
+                logits = model(images)
+            probs = torch.softmax(logits.float(), dim=1)
+            confidences, predictions = probs.max(dim=1)
+            prob_rows = probs.cpu().tolist()
+            for true_idx, pred_idx, confidence, prob_row in zip(
+                labels.tolist(),
+                predictions.cpu().tolist(),
+                confidences.cpu().tolist(),
+                prob_rows,
+            ):
+                file_path, sample_label = samples[index]
+                if int(sample_label) != int(true_idx):
+                    raise RuntimeError(
+                        "Loader order does not match dataset.samples at "
+                        f"index {index}: sample label {sample_label} != "
+                        f"batch label {true_idx}. Refusing to mislabel files."
+                    )
+                records.append(
+                    {
+                        "file": _relative_file(file_path),
+                        "filename": Path(file_path).name,
+                        "true_index": int(true_idx),
+                        "true_label": CLASS_NAMES[int(true_idx)],
+                        "predicted_index": int(pred_idx),
+                        "predicted_label": CLASS_NAMES[int(pred_idx)],
+                        "confidence_pct": float(confidence) * 100.0,
+                        "correct": bool(int(pred_idx) == int(true_idx)),
+                        "probabilities": {
+                            name: float(prob_row[i])
+                            for i, name in enumerate(CLASS_NAMES)
+                        },
+                    }
+                )
+                index += 1
+            if index % 512 < len(labels):  # sparse progress for the log
+                print(f"  ...{index}/{len(samples)} images scored")
+    if index != len(samples):
+        raise RuntimeError(f"Scored {index} images but dataset has {len(samples)}.")
+    return records
+
+
+def _record_csv_row(record: dict[str, Any]) -> dict[str, Any]:
+    row = {
+        "file": record["file"],
+        "filename": record["filename"],
+        "true_label": record["true_label"],
+        "predicted_label": record["predicted_label"],
+        "confidence_pct": round(float(record["confidence_pct"]), 4),
+        "correct": bool(record["correct"]),
+    }
+    for name in CLASS_NAMES:
+        row[f"prob_{name}"] = round(float(record["probabilities"][name]), 6)
+    return row
+
+
+def save_predictions_csv(
+    records: Sequence[dict[str, Any]], output_path: str | Path
+) -> Path:
+    """Write every per-image prediction (lets anyone audit the metrics
+    later without ever touching the test set again)."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = list(_record_csv_row(records[0]).keys()) if records else [
+        "file", "filename", "true_label", "predicted_label",
+        "confidence_pct", "correct", *[f"prob_{n}" for n in CLASS_NAMES],
+    ]
+    with output_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for record in records:
+            writer.writerow(_record_csv_row(record))
+    return output_path
+
+
+def worst_mistakes(
+    records: Sequence[dict[str, Any]], limit: int = DEFAULT_WORST_MISTAKES_LIMIT
+) -> list[dict[str, Any]]:
+    """Wrong predictions first, most confident (worst) first."""
+    wrong = [r for r in records if not r["correct"]]
+    wrong.sort(key=lambda r: float(r["confidence_pct"]), reverse=True)
+    return wrong[:limit]
+
+
+def save_worst_mistakes(
+    records: Sequence[dict[str, Any]],
+    output_path: str | Path,
+    limit: int = DEFAULT_WORST_MISTAKES_LIMIT,
+) -> Path:
+    """Write the worst-mistakes list: rank, file, true, predicted, confidence."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "rank", "file", "filename", "true_label", "predicted_label",
+        "confidence_pct", "correct",
+    ]
+    with output_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for rank, record in enumerate(
+            worst_mistakes(records, limit=limit), start=1
+        ):
+            writer.writerow(
+                {
+                    "rank": rank,
+                    "file": record["file"],
+                    "filename": record["filename"],
+                    "true_label": record["true_label"],
+                    "predicted_label": record["predicted_label"],
+                    "confidence_pct": round(float(record["confidence_pct"]), 4),
+                    "correct": bool(record["correct"]),
+                }
+            )
+    return output_path
+
+
+def evaluate_test_set(
+    checkpoint_path: str | Path | None = None,
+    outputs_dir: str | Path | None = None,
+    device: str | None = None,
+    batch_size: int | None = None,
+    image_size: int | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run the SINGLE final evaluation on the locked test set (Phase 4).
+
+    Steps: load frozen best checkpoint strictly (``weights_only=True``,
+    best chosen by VALIDATION F1 in Phase 3) -> inference over the shipped
+    Testing/ set (``data/processed/test``, no augmentation, image size from
+    the checkpoint config so preprocessing matches training/validation
+    exactly) -> ``compute_metrics`` -> write outputs/results.json,
+    classification_report.txt, confusion_matrix.png (rows=true,
+    cols=predicted), test_predictions.csv and worst_mistakes.csv.
+
+    Test-once guard: if results.json already exists this raises
+    FileExistsError unless ``force=True``. Never re-tune from these numbers.
+    """
+    import torch
+
+    device_name = device or DEVICE
+    outputs_dir_path = (
+        Path(outputs_dir) if outputs_dir is not None else Path(RESULTS_JSON_PATH).parent
     )
+    results_path = outputs_dir_path / "results.json"
+    if results_path.is_file() and not force:
+        raise FileExistsError(
+            f"{results_path} already exists: the test set has already been "
+            "evaluated once (Phase 4 rule: test touched once, at the end). "
+            "Pass force=True only to deliberately overwrite that single run."
+        )
+
+    ckpt_path = (
+        Path(checkpoint_path) if checkpoint_path is not None else BEST_CHECKPOINT_PATH
+    )
+    # Load + strictly check the checkpoint BEFORE building the test loader.
+    model, checkpoint = load_evaluation_model(ckpt_path, device=device_name)
+    ckpt_config = checkpoint.get("config", {}) or {}
+    resolved_image_size = int(
+        image_size or ckpt_config.get("image_size") or IMAGE_SIZE
+    )
+    resolved_batch_size = int(batch_size or ckpt_config.get("batch_size") or 32)
+
+    from src.data import get_test_loader
+
+    torch.manual_seed(SEED)
+    test_loader = get_test_loader(
+        batch_size=resolved_batch_size, image_size=resolved_image_size
+    )
+    print(
+        f"Phase 4 final evaluation: checkpoint={_relative_file(ckpt_path)} "
+        f"epoch={checkpoint.get('epoch')} val_f1={float(checkpoint.get('val_f1', 0)):.4f} "
+        f"device={device_name} image_size={resolved_image_size} "
+        f"batch_size={resolved_batch_size}"
+    )
+    print(f"Test images: {len(test_loader.dataset)} "
+          f"class_counts={test_loader.dataset.class_counts} (no augmentation)")
+
+    records = collect_predictions(model, test_loader, device=device_name)
+    y_true = [r["true_index"] for r in records]
+    y_pred = [r["predicted_index"] for r in records]
+    metrics = compute_metrics(y_true, y_pred, CLASS_NAMES)
+
+    support = {
+        name: int(sum(row))
+        for name, row in zip(CLASS_NAMES, metrics["confusion_matrix"])
+    }
+    enriched = dict(metrics)
+    enriched.update(
+        {
+            "support": support,
+            "num_test_images": len(records),
+            "split": "test (shipped Testing/, evaluated once in Phase 4)",
+            "checkpoint": _relative_file(ckpt_path),
+            "checkpoint_epoch": int(checkpoint.get("epoch", 0)),
+            "checkpoint_val_macro_f1": float(checkpoint.get("val_f1", 0.0)),
+            "image_size": resolved_image_size,
+            "batch_size": resolved_batch_size,
+            "device": device_name,
+            "seed": SEED,
+            "disclaimer": DISCLAIMER,
+        }
+    )
+
+    paths = save_results(enriched, outputs_dir=outputs_dir_path)
+    paths["predictions"] = save_predictions_csv(
+        records, outputs_dir_path / PREDICTIONS_FILENAME
+    )
+    paths["worst_mistakes"] = save_worst_mistakes(
+        records, outputs_dir_path / WORST_MISTAKES_FILENAME
+    )
+
+    print(
+        f"TEST RESULTS (single final run): accuracy={metrics['accuracy']:.2f}% "
+        f"macro_f1={metrics['macro_f1']:.4f} weighted_f1={metrics['weighted_f1']:.4f} "
+        f"n={len(records)}"
+    )
+    for name in CLASS_NAMES:
+        pc = metrics["per_class"][name]
+        print(
+            f"  {name}: precision={pc['precision']:.4f} recall={pc['recall']:.4f} "
+            f"f1={pc['f1']:.4f} support={support[name]}"
+        )
+    for key, path in paths.items():
+        print(f"Wrote {key}: {path}")
+    return {"metrics": enriched, "records": records, "paths": paths}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI: ``python -m src.evaluate`` runs the single Phase 4 evaluation."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--checkpoint", type=str, default=None,
+                        help="checkpoint path (default: models/best_model.pth)")
+    parser.add_argument("--force", action="store_true",
+                        help="overwrite an existing results.json (deliberate "
+                             "second run only; default refuses — test once)")
+    parser.add_argument("--device", type=str, default=None,
+                        help="cuda/cpu (default: auto from src.config)")
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--image-size", type=int, default=None)
+    args = parser.parse_args(argv)
+
+    evaluate_test_set(
+        checkpoint_path=args.checkpoint,
+        device=args.device,
+        batch_size=args.batch_size,
+        image_size=args.image_size,
+        force=args.force,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
