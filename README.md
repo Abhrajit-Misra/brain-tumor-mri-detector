@@ -38,7 +38,8 @@ confident test error was 99.27% confident and still wrong (see
 
 Copied exactly from `outputs/results.json` (the one evaluation of the
 locked shipped `Testing/` set, checkpoint epoch 10, chosen by
-validation macro F1 **0.9325** — never by test scores):
+validation macro F1 **0.9325** — never by test scores; the validation
+accuracy in the table is from `outputs/phase3_trials.json`):
 
 | Metric | Value (from `results.json`) |
 |---|---|
@@ -271,6 +272,27 @@ dataset, weight file or secret.
   exhaustively removed beyond the train/val group-aware split.
 - Full rules: `AGENTS.md` §3 (hard rules) and `architecture.md` §9
   (risks & limitations).
+
+## Phase 8 — final QA (completed)
+
+Final checks were executed (not just planned) with a dedicated,
+re-runnable audit — `python scripts/check_phase8.py`, which writes
+`outputs/phase8_verification.json` (locally generated, git-ignored
+like every other `outputs/` file; the full written report is
+`outputs/phase8_final_report.md`, also generated locally). The audit
+never re-runs the test evaluation — it recomputes the frozen numbers
+from the stored matrix/predictions, loads the frozen checkpoint, and
+practises the demo above through the GUI:
+
+| Phase 8 item | Result |
+|---|---|
+| Fresh app run; numbers match `outputs/` exactly | ✅ Fresh Streamlit session: 0 exceptions, 4 tabs, sidebar shows the loaded epoch-10 checkpoint (val F1 0.9325), Metrics shows 87.4% / 86.9% / 86.9% — exactly `results.json` |
+| Test numbers from the single frozen-checkpoint run | ✅ Accuracy/F1/per-class recomputed from `confusion_matrix` and from all 1,600 rows of `test_predictions.csv` match `results.json`; checkpoint (`weights_only=True`, strict load) is epoch 10 with the stored validation F1; the test-once guard in `src/evaluate.py` refuses a second run |
+| No `data/`, `*.pth`, `kaggle.json` in git; disclaimer in README + GUI | ✅ None tracked; `.gitignore` covers `data/`, `models/*.pth`, `outputs/`, `kaggle.json`, `.env`; disclaimer visible in this README, the GUI sidebar/title/tabs, and `results.json` |
+| Confusion matrix + 3 heatmaps present; mistakes honest | ✅ `confusion_matrix.png` plus correct-tumor / correct-no-tumor / wrong Grad-CAM figures; glioma recall 0.6200 and the 99.27%-confident error are stated above, not hidden |
+| Git commit; demo script practised once | ✅ Demo uploads through the GUI (tumor → no-tumor → known-wrong) returned the frozen labels/confidences; this phase is committed and pushed as its own commit |
+
+**For education only — not a medical diagnosis tool.**
 
 ## Documents — the only 4 Markdown files
 
