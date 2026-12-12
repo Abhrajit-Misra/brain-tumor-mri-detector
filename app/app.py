@@ -317,7 +317,7 @@ def main():
         st.sidebar.write(
             f"Model status: loaded ({BEST_CHECKPOINT_PATH.name}, "
             f"epoch {ckpt.get('epoch')}, val macro F1 "
-            f"{float(ckpt.get('val_f1', 0.0)):.4f}, "
+            f"{float(ckpt.get('val_f1') or 0.0):.4f}, "
             f"device {predictor.device}, {predictor.image_size}px)"
         )
     else:

@@ -1,0 +1,8 @@
+# Streamlit server settings for the brain-tumor MRI GUI.
+# The uploader accepts jpg/jpeg/png up to 10 MB, matching the app-level
+# check in app/app.py (MAX_UPLOAD_BYTES). With this set, the dropzone
+# footer also reads "10MB per file" instead of Streamlit's 200MB default,
+# and oversized files are rejected before upload instead of after it.
+# The app-level check stays as defence in depth.
+[server]
+maxUploadSize = 10
