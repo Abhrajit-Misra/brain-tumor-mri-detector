@@ -1,10 +1,15 @@
-"""Streamlit GUI scaffold for the brain-tumor MRI classifier (Phase 2).
+"""Streamlit GUI for the brain-tumor MRI classifier (Phase 5: real model).
 
 Run with:  streamlit run app/app.py
 
-IMPORTANT (scaffold): there is no trained model yet. Every prediction,
-probability and heatmap shown here is DUMMY / EXAMPLE ONLY data, clearly
-labelled as such. Phase 5 wires in the real model, Grad-CAM and metrics.
+Predictions, confidences and Grad-CAM heatmaps come from the frozen best
+checkpoint (models/best_model.pth) through the shared ``src.predict``
+module - the same preprocessing as the Phase 4 test evaluation, so the
+GUI can never drift from evaluation. Metrics come from
+``outputs/results.json`` (the single Phase 4 test run); the Gallery tab
+shows the saved figures in ``outputs/gradcam_samples/``.
+
+Disclaimer: For education only - not a medical diagnosis tool.
 """
 
 import json
@@ -13,7 +18,6 @@ from io import BytesIO
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import numpy as np
 import streamlit as st
 from PIL import Image
 
@@ -21,39 +25,38 @@ from PIL import Image
 # Add the project root to sys.path so `src.config` can be found when the
 # app is started from anywhere. If that import fails (e.g. torch is still
 # installing, since src/config.py imports torch), fall back to local
-# copies of the same frozen values so this scaffold still runs.
+# copies of the same frozen values so the app still runs.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 try:
-    from src.config import CLASS_NAMES, DISCLAIMER, RESULTS_JSON_PATH
-except ImportError:  # torch (or src.config) not ready yet: use local defaults
+    from src.config import BEST_CHECKPOINT_PATH, CLASS_NAMES, DISCLAIMER, RESULTS_JSON_PATH
+    from src.predict import load_predictor, predict_with_gradcam
+
+    PREDICT_IMPORT_ERROR = None
+except ImportError as exc:  # torch/grad-cam not ready: Metrics/Gallery still work
     CLASS_NAMES = ["glioma", "meningioma", "pituitary", "notumor"]
     DISCLAIMER = "For education only — not a medical diagnosis tool."
     RESULTS_JSON_PATH = PROJECT_ROOT / "outputs" / "results.json"
+    BEST_CHECKPOINT_PATH = PROJECT_ROOT / "models" / "best_model.pth"
+    load_predictor = None
+    predict_with_gradcam = None
+    PREDICT_IMPORT_ERROR = str(exc)
 
 OUTPUTS_DIR = RESULTS_JSON_PATH.parent
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png"}
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB upload cap
 
-# Fixed dummy probabilities (sum to 1.0). EXAMPLE ONLY — not a real model.
-DUMMY_PROBS = {
-    "glioma": 0.62,
-    "meningioma": 0.18,
-    "pituitary": 0.12,
-    "notumor": 0.08,
-}
 
+@st.cache_resource(show_spinner="Loading the trained model (best_model.pth)...")
+def load_cached_predictor():
+    """Load models/best_model.pth once (strict, weights_only=True) and reuse.
 
-@st.cache_resource
-def load_dummy_model_stub():
-    """Phase 5 stub: replace this with real checkpoint loading.
-
-    Loads nothing heavy. Phase 5 will load models/best_model.pth here
-    (with weights_only=True) and cache it with @st.cache_resource.
+    All images flow through src.predict, whose preprocessing (eval
+    transform at the checkpoint's image size) is identical to Phase 4.
     """
-    return {"status": "scaffold (dummy predictions)", "checkpoint": None}
+    return load_predictor()
 
 
 def _pct(value):
@@ -77,49 +80,29 @@ def _first_value(data, *keys):
     return None
 
 
-def make_placeholder_figure(image):
-    """3-panel PLACEHOLDER figure: original | heatmap | overlay.
-
-    Deterministic (a fixed centre 'blob', no randomness at all), so the
-    scaffold looks the same every run. This is NOT Grad-CAM.
-    """
-    small = image.copy()
-    small.thumbnail((256, 256))  # keep the placeholder figure light
-    gray = np.asarray(small.convert("L"), dtype=float) / 255.0
-
-    height, width = gray.shape
-    yy, xx = np.mgrid[0:height, 0:width]
-    sigma = max(height, width) * 0.25
-    heat = np.exp(-((xx - width / 2) ** 2 + (yy - height / 2) ** 2) / (2 * sigma**2))
-
-    fig, axes = plt.subplots(1, 3, figsize=(9, 3))
-    axes[0].imshow(gray, cmap="gray")
-    axes[0].set_title("Original (uploaded)")
-    axes[1].imshow(heat, cmap="jet")
-    axes[1].set_title("Placeholder heatmap")
-    axes[2].imshow(gray, cmap="gray")
-    axes[2].imshow(heat, cmap="jet", alpha=0.45)
-    axes[2].set_title("Overlay (placeholder)")
-    for ax in axes:
-        ax.axis("off")
-    fig.suptitle("PLACEHOLDER — dummy heatmap, not Grad-CAM (arrives Phase 5)")
-    fig.tight_layout()
-    return fig
-
-
-def show_predict_tab():
-    st.header("Predict — upload an MRI (scaffold / dummy mode)")
-    st.warning(
-        "Scaffold mode: predictions below are FIXED DUMMY values "
-        "(EXAMPLE ONLY), not output from a trained model."
+def show_predict_tab(predictor, model_error=None):
+    st.header("Predict — upload an MRI")
+    st.write(
+        "The prediction, confidence % and Grad-CAM heatmap below come from "
+        "the trained model (best checkpoint by validation F1). The heatmap "
+        "shows regions most influential to the prediction."
     )
+    if predictor is None:
+        st.error(
+            "The trained model could not be loaded, so predictions are "
+            "unavailable right now. "
+            + (f"({model_error}) " if model_error else "")
+            + "Diagnose from a terminal with: "
+            ".venv\\Scripts\\python.exe -m src.predict <image>"
+        )
+        return
 
     uploaded = st.file_uploader(
         "Upload a brain MRI image (jpg / jpeg / png, max 10 MB)",
         type=["jpg", "jpeg", "png"],
     )
     if uploaded is None:
-        st.info("Upload an image to see a preview and the dummy example output.")
+        st.info("Upload an image to see the model's prediction, confidence % and heatmap.")
         return
 
     # Validate type and size before trying to open the file.
@@ -146,24 +129,43 @@ def show_predict_tab():
 
     st.image(image, caption="Uploaded MRI preview", width="stretch")
 
-    # Dummy prediction: fixed demo probabilities, clearly labelled.
-    dummy_probs = {name: DUMMY_PROBS.get(name, 0.0) for name in CLASS_NAMES}
-    predicted = max(dummy_probs, key=dummy_probs.get)
-    confidence = dummy_probs[predicted]
+    # Real prediction + Grad-CAM via the shared src.predict module
+    # (identical preprocessing to the Phase 4 evaluation).
+    try:
+        result = predict_with_gradcam(predictor, image, true_label="unknown")
+    except Exception as exc:  # friendly error, never crash the app
+        st.error(
+            f"Sorry, prediction failed for that image "
+            f"({type(exc).__name__}: {exc}). Please try another jpg/jpeg/png."
+        )
+        return
 
     col_label, col_conf = st.columns(2)
     with col_label:
-        st.metric("Dummy predicted class (EXAMPLE ONLY)", predicted)
+        st.metric("Predicted class (this image)", result["predicted_label"])
     with col_conf:
-        st.metric("Dummy confidence (EXAMPLE ONLY)", f"{confidence:.0%}")
+        st.metric("Confidence (this image)", f"{result['confidence_pct']:.1f}%")
 
-    st.write("All-class probabilities (dummy demo values, EXAMPLE ONLY):")
-    st.bar_chart({name: round(prob * 100, 1) for name, prob in dummy_probs.items()})
+    st.write("All-class probabilities for this image (%):")
+    st.bar_chart(
+        {
+            name: round(result["probabilities"][name] * 100, 1)
+            for name in CLASS_NAMES
+        }
+    )
 
-    fig = make_placeholder_figure(image)
+    fig = result["figure"]
     st.pyplot(fig)
     plt.close(fig)
 
+    st.caption(
+        "Grad-CAM: regions most influential to the prediction (coarse "
+        "explanation aid - not a tumor outline, not a diagnosis)."
+    )
+    st.caption(
+        "Confidence % above is for this one image only - it is NOT the "
+        "test accuracy % (see the Metrics tab)."
+    )
     st.caption(DISCLAIMER)
 
 
@@ -174,7 +176,7 @@ def show_metrics_tab():
         st.info(
             "No final test results yet. These numbers will appear here after "
             "Phase 4 runs the single final evaluation and writes "
-            "outputs/results.json. No dummy numbers are shown as if they were real."
+            "outputs/results.json. Nothing is shown here until those real results exist."
         )
     else:
         try:
@@ -232,10 +234,12 @@ def show_metrics_tab():
 
 def show_gallery_tab():
     st.header("Grad-CAM Gallery")
-    st.info(
-        "Real Grad-CAM sample figures arrive in Phase 5 (generated from the "
-        "trained model). They will appear below — one correct tumor case, "
-        "one correct no-tumor case, and one wrong prediction."
+    st.write(
+        "Saved heatmap figures from the trained model: one correct tumor "
+        "case, one correct no-tumor case, and one wrong prediction (the "
+        "most-confident error from the final test run). Each figure: "
+        "original | heatmap | overlay. The heatmap shows regions most "
+        "influential to the prediction - it is not a tumor outline."
     )
 
     samples_dir = OUTPUTS_DIR / "gradcam_samples"
@@ -246,14 +250,28 @@ def show_gallery_tab():
             if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"}
         )
 
+    def _caption(path):
+        if path.name.startswith("correct_tumor"):
+            return "Correct tumor prediction: " + path.name
+        if path.name.startswith("correct_notumor"):
+            return "Correct no-tumor prediction: " + path.name
+        if path.name.startswith("wrong_prediction"):
+            return (
+                "Wrong prediction (most-confident test error): " + path.name
+            )
+        return path.name
+
     if sample_files:
         for path in sample_files:
-            st.image(str(path), caption=path.name, width="stretch")
+            st.image(str(path), caption=_caption(path), width="stretch")
     else:
-        st.write("Waiting for Phase 5 sample figures:")
-        st.write("- **Correct tumor** prediction — placeholder (Phase 5)")
-        st.write("- **Correct no-tumor** prediction — placeholder (Phase 5)")
-        st.write("- **Wrong** prediction — placeholder (Phase 5)")
+        st.info(
+            "No sample figures found yet. Generate them with: "
+            "python scripts/generate_gradcam_samples.py "
+            "(writes outputs/gradcam_samples/)."
+        )
+
+    st.caption(DISCLAIMER)
 
 
 def show_about_tab():
@@ -269,7 +287,7 @@ def show_about_tab():
     st.write("- **Transfer learning:** pretrained EfficientNet-B0 backbone with a new 4-class head trained on this dataset.")
     st.write("- **Honest split:** train / validation / test are separated first (test locked away), and augmentation is applied to training images only.")
     st.write("- **Checkpointing:** the model with the best validation F1 is kept (fixed seed 42), then the test set is used once for the final score.")
-    st.write("- **Heatmaps:** Grad-CAM shows the regions most influential to each prediction (Phase 5); confidence % is shown separately from test accuracy %.")
+    st.write("- **Heatmaps:** Grad-CAM (Predict + Gallery tabs) shows the regions most influential to each prediction; confidence % for one image is shown separately from test accuracy %.")
 
     st.subheader("Limitations")
     st.write("- Education project only — not clinically validated and not for medical use.")
@@ -282,10 +300,31 @@ def show_about_tab():
 
 def main():
     st.set_page_config(page_title="Brain Tumor MRI Classifier", layout="wide")
-    load_dummy_model_stub()  # loads the cached dummy stub (Phase 5: real model)
+
+    # Load the real model once (cached). A load failure must not kill the
+    # Metrics/Gallery/About tabs - only Predict needs the model.
+    predictor = None
+    model_error = PREDICT_IMPORT_ERROR
+    if load_predictor is not None:
+        try:
+            predictor = load_cached_predictor()
+        except Exception as exc:  # missing/corrupt checkpoint, etc.
+            model_error = f"{type(exc).__name__}: {exc}"
 
     st.sidebar.title("Brain Tumor MRI Classifier")
-    st.sidebar.write("Model status: scaffold (dummy predictions)")
+    if predictor is not None:
+        ckpt = predictor.checkpoint
+        st.sidebar.write(
+            f"Model status: loaded ({BEST_CHECKPOINT_PATH.name}, "
+            f"epoch {ckpt.get('epoch')}, val macro F1 "
+            f"{float(ckpt.get('val_f1', 0.0)):.4f}, "
+            f"device {predictor.device}, {predictor.image_size}px)"
+        )
+    else:
+        st.sidebar.error(
+            "Model status: NOT loaded - predictions unavailable. "
+            + (f"({model_error})" if model_error else "")
+        )
     st.sidebar.caption(DISCLAIMER)
 
     st.title("Brain Tumor MRI Classification")
@@ -295,7 +334,7 @@ def main():
         ["Predict", "Metrics", "Grad-CAM Gallery", "About"]
     )
     with tab_predict:
-        show_predict_tab()
+        show_predict_tab(predictor, model_error)
     with tab_metrics:
         show_metrics_tab()
     with tab_gallery:
