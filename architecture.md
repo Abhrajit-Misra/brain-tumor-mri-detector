@@ -123,13 +123,14 @@ answer but heatmap off-tumor = right-for-wrong-reasons (say so).
 Wording rule: *"regions most influential to the prediction"* — never
 "detected tumor area", never a diagnosis.
 
-## 8. Folder structure (target)
+## 8. Folder structure
 
 ```
 AGENTS.md README.md architecture.md phases.md
 requirements.txt .gitignore
 data/raw/  (Kaggle unzip: Training/ Testing/)   data/processed/{train,val,test}/<class>/
 src/config.py data.py model.py train.py evaluate.py gradcam.py predict.py
+scripts/audit_dataset.py prepare_data.py generate_gradcam_samples.py check_phase*.py
 app/app.py
 models/best_model.pth            (git-ignored)
 outputs/results.json classification_report.txt confusion_matrix.png
